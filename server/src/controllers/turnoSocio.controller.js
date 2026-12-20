@@ -2,8 +2,8 @@ const prisma = require('../config/prisma');
 const { asegurarCargosAlDia, calcularCicloActual } = require('../services/cargos.service');
 const { getOcultarInscriptosEnabled } = require('../config/ocultarInscriptosCache');
 
-// Helper para calcular Lunes 00:00:00 UTC y Domingo 23:59:59 UTC de la semana de cualquier fecha
-// sin sufrir distorsiones por zona horaria local del servidor
+// Helper para calcular Lunes 00:00:00 UTC y Lunes siguiente 00:00:00 UTC (límite exclusivo) de la semana de cualquier fecha
+// sin sufrir distorsiones por zona horaria local del servidor ni redondeo de .999ms en columnas @db.Date de MySQL
 function calcularRangoSemanaUTC(fechaStr) {
     const isoStr = typeof fechaStr === 'string' ? fechaStr.split('T')[0] : new Date(fechaStr).toISOString().split('T')[0];
     const [y, m, d] = isoStr.split('-').map(Number);
@@ -15,11 +15,11 @@ function calcularRangoSemanaUTC(fechaStr) {
     lunes.setUTCDate(targetUTC.getUTCDate() + diffToMonday);
     lunes.setUTCHours(0, 0, 0, 0);
     
-    const domingo = new Date(lunes);
-    domingo.setUTCDate(lunes.getUTCDate() + 6);
-    domingo.setUTCHours(23, 59, 59, 999);
+    const lunesSiguiente = new Date(lunes);
+    lunesSiguiente.setUTCDate(lunes.getUTCDate() + 7);
+    lunesSiguiente.setUTCHours(0, 0, 0, 0);
     
-    return { lunes, domingo };
+    return { lunes, lunesSiguiente };
 }
 
 // Helper para extraer YYYY, MM, DD en timezone America/Argentina/Buenos_Aires
@@ -52,13 +52,13 @@ function extraerFechaNominalArgentina(fechaInput) {
     return { year, month, day, isoDate };
 }
 
-// Helper para calcular el rango del MES CALENDARIO (día 1 al último día del mes) en UTC
-// para columnas @db.Date, sin sufrir el desfasaje UTC-3 de setHours(0,0,0,0).
+// Helper para calcular el rango del MES CALENDARIO (día 1 00:00Z a día 1 del mes siguiente 00:00Z, límite exclusivo)
+// para columnas @db.Date, sin sufrir el desfasaje UTC-3 ni redondeo de .999ms en MySQL.
 function calcularRangoMesCalendarioUTC(fechaInput) {
     const { year, month } = extraerFechaNominalArgentina(fechaInput);
     const inicioMes = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
-    const finMes = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
-    return { inicioMes, finMes, year, month };
+    const inicioMesSiguiente = new Date(Date.UTC(year, month, 1, 0, 0, 0, 0));
+    return { inicioMes, inicioMesSiguiente, year, month };
 }
 
 // Cuenta cuántas veces caen los días de la semana indicados (0=Dom..6=Sab) en un mes calendario (year, month 1..12)
@@ -380,14 +380,14 @@ const reservarTurno = async (req, res) => {
             // NOTA: Si configuracion.maxReservasSemana > 0, se evalúa aquí ANTES del validador por Plan
             // y actúa como tope duro semanal global, bloqueando igual aunque permitirRecuperoMensual sea true.
             if (configuracion?.maxReservasSemana > 0) {
-                const { lunes, domingo } = calcularRangoSemanaUTC(fechaIso);
+                const { lunes, lunesSiguiente } = calcularRangoSemanaUTC(fechaIso);
 
                 const turnosSemana = await tx.turnoCliente.count({
                     where: {
                         clienteId: clienteIdInt,
                         fecha: {
                             gte: lunes,
-                            lte: domingo
+                            lt: lunesSiguiente
                         },
                         ...branchWhere
                     }
@@ -412,12 +412,12 @@ const reservarTurno = async (req, res) => {
                 let rangoMsg = '';
 
                 if (tipoFrec === 'SEMANAL') {
-                    const { lunes, domingo } = calcularRangoSemanaUTC(fechaIso);
+                    const { lunes, lunesSiguiente } = calcularRangoSemanaUTC(fechaIso);
 
                     const count = await tx.turnoCliente.count({
                         where: {
                             clienteId: clienteIdInt,
-                            fecha: { gte: lunes, lte: domingo },
+                            fecha: { gte: lunes, lt: lunesSiguiente },
                             ...branchWhere
                         }
                     });
@@ -430,12 +430,12 @@ const reservarTurno = async (req, res) => {
                             limiteExcedido = true;
                             rangoMsg = 'esta semana';
                         } else {
-                            const { inicioMes, finMes, year, month } = calcularRangoMesCalendarioUTC(fechaIso);
+                            const { inicioMes, inicioMesSiguiente, year, month } = calcularRangoMesCalendarioUTC(fechaIso);
 
                             const turnosMes = await tx.turnoCliente.findMany({
                                 where: {
                                     clienteId: clienteIdInt,
-                                    fecha: { gte: inicioMes, lte: finMes },
+                                    fecha: { gte: inicioMes, lt: inicioMesSiguiente },
                                     estado: { in: ['ACTIVO', 'CANCELADO_PENALIZADO'] },
                                     ...branchWhere
                                 },
